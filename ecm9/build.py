@@ -27,7 +27,8 @@ through the step's .index file (byte ranges: ~14 MB of a ~90 MB file, ~450 MB a 
                     THUNDER_MIN[1] J/kg, and the strength = cp x sqrt(CAPE) (the ingredients of ECMWF's own lightning
                     scheme) on a log scale from THUNDER_SPAN[0] (= 1) to THUNDER_SPAN[1] (= 255); G = the model's snow
                     share of that rain (snowfall sf / tp, 0..255, only where tp >= SNOW_MIN_MM - its own phase
-                    physics on its own 9 km terrain)
+                    physics on its own 9 km terrain). Since 2026-12-01 the marks' messages are OPTIONAL: a period
+                    whose cp / mucape / sf the open data lack gets no thunder / snow marks (0) instead of failing the run
   out/m<run>.png    mean sea level pressure (2026-10-22, user: "an MSLP layer with smooth pressure lines"): the same
                     layout, frame k = AT run + 3k h; 16 bits, hPa = PRES_MIN + value x PRES_SCALE
   out/a<run>.png    850 hPa temperature (2026-10-26): the same layout, frame k = AT its hour; 16 bits, deg C =
@@ -79,6 +80,11 @@ LOOKBACK = 6                                   # runs looked back for the newest
 TRIES = 4                                      # attempts per file and mirror (waits 3, 6, 9 s between them)
 WORKERS = 4                                    # steps fetched at once (the downloads were most of the ~10 min build)
 PARAMS = ("tp", "10u", "10v", "2t", "cp", "mucape", "sf", "msl")   # the surface messages taken from each step
+# OPTIONAL (2026-12-01): the messages that only feed the rain's MARKS (thunder: cp + mucape; snow: sf). ECMWF's 30/11 12Z
+# open data came without sf at every step from +150 h (both mirrors, 0.1 and 0.25 deg) and every build failed for hours,
+# the map stuck on an older run. A missing one of these now only leaves that period's thunder / snow marks out (named in
+# the log); a missing rain / wind / temperature / pressure / gust / upper-air message still fails the build.
+OPTIONAL = ("cp", "mucape", "sf")
 # the upper air (2026-10-26, user: "850 hPa temperature with lines of equal temperature" + "a general 500 hPa geopotential
 # map with pressure lines"): the same step's pressure-level file (-pl); key = param + level
 PL_PARAMS = (("t", "850"), ("gh", "500"))
@@ -189,9 +195,10 @@ def newest(published):
     return None
 
 
-def pick(run, step, kind, want):
+def pick(run, step, kind, want, optional=()):
     """{key: GRIB message bytes} from one file via its .index byte ranges; want = {key: (param, level or None)} or
-    {key: [(param, level), ...]} = alternatives, the first one the index has wins (its param: out[key + ":param"])"""
+    {key: [(param, level), ...]} = alternatives, the first one the index has wins (its param: out[key + ":param"]).
+    A key in `optional` that the index lacks is left out of the answer (logged); any other missing key is an error"""
     idx = fetch(stem(run, step, kind) + ".index")
     if idx is None: raise RuntimeError("no %s index for +%dh" % (kind, step))
     alts = {key: (w if isinstance(w, list) else [w]) for key, w in want.items()}
@@ -205,6 +212,9 @@ def pick(run, step, kind, want):
     lines = {key: j for key, (rank, j) in lines.items()}
     out = {}
     for key in want:
+        if key not in lines and key in optional:
+            print("note: no %s in the %s index of +%dh (%s) - its marks left out" % (key, kind, step, stem(run, step, kind)), flush=True)
+            continue
         if key not in lines: raise RuntimeError("no %s in the %s index of +%dh" % (key, kind, step))
         o, n = lines[key]["_offset"], lines[key]["_length"]
         msg = fetch(stem(run, step, kind) + ".grib2", (o, o + n - 1))
@@ -218,7 +228,7 @@ def messages(run, step):
     """{key: GRIB message bytes} of one step: PARAMS from the surface file, PL_PARAMS ("t850", "gh500") from the -pl one"""
     want = {p: (p, None) for p in PARAMS}
     want["gust"] = [(g, None) for g in GUST]
-    out = pick(run, step, "sfc", want)
+    out = pick(run, step, "sfc", want, OPTIONAL)
     out.update(pick(run, step, "pl", {p + lv: (p, lv) for p, lv in PL_PARAMS}))
     return out
 
@@ -284,11 +294,14 @@ def build(run, out):
     prev, rain, us, vs, ts, ps, a8, z5, gs, gw, got = None, [], [], [], [], [], [], [], [], [], 0
     ep, ea, ez = [], [], []                    # Europe: pressure, 850 hPa temperature, 500 hPa height (at EU_RES)
     pcp = psf = pcape = None; thunder, snow = [], []
+    gaps = {"thunder": [], "snow": []}         # frames whose marks were left out (an OPTIONAL message missing)
     hours, tail_from, last_h = [], None, 0
     for (srun, step, hour), m in fetched(plan(run)):
         got += sum(len(x) for x in m.values() if isinstance(x, bytes))
         cur = decode(m["tp"])                  # m accumulated since the SOURCE run's start
-        ccp, csf, cape = decode(m["cp"]), decode(m["sf"]), np.nan_to_num(decode(m["mucape"]))
+        opt = lambda k: decode(m[k]) if k in m else None   # OPTIONAL: None when the step's file lacked it
+        ccp, csf, cape = opt("cp"), opt("sf"), opt("mucape")
+        if cape is not None: cape = np.nan_to_num(cape)
         if hour is None:                       # the tail's base: only where its first period's totals start from
             prev, pcp, psf, pcape = cur, ccp, csf, cape
             continue
@@ -304,17 +317,23 @@ def build(run, out):
         gs.append(np.nan_to_num(decode(m["gust"])))
         gw.append(3 if m["gust:param"] == "10fg3" else LONG_STEP if step > HORIZON else 1)   # its window, h (see GUST)
         # the marks: this period's convective rain + snowfall (accumulated, m) and the larger CAPE of its two ends; the
-        # thresholds are per 3 hours, so a 6-hour period's totals count at their 3-hour rate (x STEP / per)
+        # thresholds are per 3 hours, so a 6-hour period's totals count at their 3-hour rate (x STEP / per). Each kind
+        # needs its messages at BOTH ends of the period; without them (OPTIONAL) that frame simply has no such marks
         lvl = np.zeros(cur.shape, np.uint8); share = np.zeros(cur.shape, np.uint8)
-        if pcp is not None:
-            rate = STEP / float(per)
-            cp3, sf3, cmax = np.clip(ccp - pcp, 0, None) * 1000.0 * rate, np.clip(csf - psf, 0, None) * 1000.0, np.maximum(cape, pcape)
-            on = (cp3 >= THUNDER_MIN[0]) & (cmax >= THUNDER_MIN[1])
-            idx = cp3[on] * np.sqrt(cmax[on])
-            f = np.log(np.maximum(idx, THUNDER_SPAN[0]) / THUNDER_SPAN[0]) / np.log(THUNDER_SPAN[1] / THUNDER_SPAN[0])
-            lvl[on] = (1 + np.rint(np.clip(f, 0, 1) * 254)).astype(np.uint8)
-            wet = tp * rate >= SNOW_MIN_MM
-            share[wet] = np.rint(np.clip(sf3[wet] / tp[wet], 0, 1) * 255).astype(np.uint8)
+        rate = STEP / float(per)
+        if hours:                              # frame 0 (the analysis, no period before it) never has marks
+            if all(a is not None for a in (ccp, pcp, cape, pcape)):
+                cp3, cmax = np.clip(ccp - pcp, 0, None) * 1000.0 * rate, np.maximum(cape, pcape)
+                on = (cp3 >= THUNDER_MIN[0]) & (cmax >= THUNDER_MIN[1])
+                idx = cp3[on] * np.sqrt(cmax[on])
+                f = np.log(np.maximum(idx, THUNDER_SPAN[0]) / THUNDER_SPAN[0]) / np.log(THUNDER_SPAN[1] / THUNDER_SPAN[0])
+                lvl[on] = (1 + np.rint(np.clip(f, 0, 1) * 254)).astype(np.uint8)
+            else: gaps["thunder"].append(hour)
+            if csf is not None and psf is not None:
+                sf3 = np.clip(csf - psf, 0, None) * 1000.0
+                wet = tp * rate >= SNOW_MIN_MM
+                share[wet] = np.rint(np.clip(sf3[wet] / tp[wet], 0, 1) * 255).astype(np.uint8)
+            else: gaps["snow"].append(hour)
         thunder.append(lvl); snow.append(share)
         pcp, psf, pcape = ccp, csf, cape
         hours.append(hour); last_h = hour
@@ -387,6 +406,8 @@ def build(run, out):
           time.strftime("%Y-%m-%d %HZ", time.gmtime(run)), len(rain), nx, ny, got / 1e6, kb(name), float(np.max(rain)),
           kb(wname), float(spd.max()), kb(tname), float(np.min(ts)), float(np.max(ts)), kb(xname),
           int((th > 0).sum()), *(int(np.percentile(th[th > 0], q)) if (th > 0).any() else 0 for q in (50, 90, 100)), int((sn >= 128).sum())))
+    for kind, hs in gaps.items():              # OPTIONAL messages the open data lacked (see OPTIONAL)
+        if hs: print("NOTE: %s marks left out at +%s h (a message missing from the open data)" % (kind, ",".join(str(h) for h in hs)))
     print("pressure png %.1f KB (%.1f..%.1f hPa)" % (kb(mname), float(np.min(ps)), float(np.max(ps))))
     print("Europe %d x %d: 850 hPa png %.1f KB, 500 hPa png %.1f KB, pressure png %.1f KB (%.1f..%.1f hPa)" % (
           len(elon), len(elat), kb(eaname), kb(ezname), kb(emname), float(np.min(ep)), float(np.max(ep))))
